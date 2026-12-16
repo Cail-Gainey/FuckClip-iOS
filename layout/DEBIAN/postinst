@@ -1,0 +1,5 @@
+#!/bin/sh
+# Restart pasted so FuckClipDaemon.dylib loads immediately after installation
+# (launchd respawns pasted automatically on next clipboard request).
+killall -9 pasted >/dev/null 2>&1 || pkill -9 pasted >/dev/null 2>&1 || true
+exit 0

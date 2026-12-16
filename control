@@ -1,0 +1,9 @@
+Package: com.gainey.fuckclip
+Name: FuckClip
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: System-wide iOS clipboard read & write firewall for Rootless and RootHide (iOS 14-16+). Per-app Read/Write policies with Ask, Allow Once, Block, Always Allow, and Always Block popup controls.
+Maintainer: Gainey
+Author: Gainey
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader

@@ -1,0 +1,118 @@
+name: Build FuckClip (Rootless & RootHide)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.scheme }} (.deb)
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [rootless, roothide]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (ldid, dpkg, fakeroot)
+        run: |
+          brew update
+          brew install ldid dpkg fakeroot
+
+      - name: Install RootHide-compatible Theos & iOS 16.5 SDK
+        env:
+          THEOS: /Users/runner/theos
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "THEOS=/Users/runner/theos" >> "$GITHUB_ENV"
+          git clone --depth=1 --recursive https://github.com/roothide/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+          gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir /tmp
+          tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS/sdks"
+          rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
+          ls -la "$THEOS/sdks"
+
+      - name: Validate plists and scripts
+        run: |
+          chmod +x scripts/build.sh layout/DEBIAN/postinst
+          bash -n scripts/build.sh
+          sh -n layout/DEBIAN/postinst
+          plutil -lint \
+            TweakDaemon/FuckClipDaemon.plist \
+            TweakSpringBoard/FuckClipUI.plist \
+            Prefs/entry.plist \
+            Prefs/Resources/Info.plist \
+            Prefs/Resources/Root.plist
+
+      - name: Build & Package (${{ matrix.scheme }})
+        run: |
+          make clean THEOS_PACKAGE_SCHEME=${{ matrix.scheme }}
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=${{ matrix.scheme }}
+          ls -la packages/
+
+      - name: Verify .deb structure and Mach-O linkage
+        run: |
+          DEB=$(ls -1 packages/*.deb | head -n 1)
+          echo "Inspecting package: $DEB"
+          dpkg-deb --info "$DEB"
+          echo "=== Package Contents ==="
+          dpkg-deb --contents "$DEB"
+
+          # Verify expected Architecture
+          ARCH=$(dpkg-deb -f "$DEB" Architecture)
+          echo "Package Architecture: $ARCH"
+          if [[ "${{ matrix.scheme }}" == "rootless" ]] && [[ "$ARCH" != "iphoneos-arm64" ]]; then
+            echo "[ERROR] Expected iphoneos-arm64 for rootless, got $ARCH" >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.scheme }}" == "roothide" ]] && [[ "$ARCH" != "iphoneos-arm64e" ]]; then
+            echo "[ERROR] Expected iphoneos-arm64e for roothide, got $ARCH" >&2
+            exit 1
+          fi
+
+          # Extract and inspect Mach-O binaries
+          mkdir -p /tmp/verify-deb
+          dpkg-deb -x "$DEB" /tmp/verify-deb
+
+          DAEMON_DYLIB=$(find /tmp/verify-deb -name "FuckClipDaemon.dylib" | head -n 1)
+          UI_DYLIB=$(find /tmp/verify-deb -name "FuckClipUI.dylib" | head -n 1)
+          PREFS_BIN=$(find /tmp/verify-deb -name "FuckClipPrefs" -type f | head -n 1)
+          PREFS_ENTRY=$(find /tmp/verify-deb -name "FuckClipPrefs.plist" | head -n 1)
+
+          for f in "$DAEMON_DYLIB" "$UI_DYLIB" "$PREFS_BIN" "$PREFS_ENTRY"; do
+            if [[ -z "$f" || ! -f "$f" ]]; then
+              echo "[ERROR] Missing expected packaged file in $DEB" >&2
+              exit 1
+            fi
+          done
+
+          echo "=== Mach-O architectures ==="
+          file "$DAEMON_DYLIB" "$UI_DYLIB" "$PREFS_BIN"
+
+          echo "=== FuckClipDaemon.dylib linked libraries ==="
+          otool -L "$DAEMON_DYLIB"
+          if otool -L "$DAEMON_DYLIB" | grep -q "UIKit"; then
+            echo "[ERROR] FuckClipDaemon.dylib must NOT link UIKit!" >&2
+            exit 1
+          fi
+
+          echo "=== FuckClipUI.dylib linked libraries ==="
+          otool -L "$UI_DYLIB"
+
+          echo "=== FuckClipPrefs linked libraries ==="
+          otool -L "$PREFS_BIN"
+
+          echo "All verifications PASSED for ${{ matrix.scheme }}!"
+
+      - name: Upload .deb artifact (${{ matrix.scheme }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: FuckClip-${{ matrix.scheme }}-deb
+          path: packages/*.deb
+          if-no-files-found: error
