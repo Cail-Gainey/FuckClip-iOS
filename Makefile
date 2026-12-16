@@ -1,5 +1,5 @@
 export THEOS_PACKAGE_SCHEME ?= rootless
-export TARGET := iphone:clang:latest:14.0
+export TARGET ?= iphone:clang:16.5:14.0
 export ARCHS = arm64 arm64e
 export INSTALL_TARGET_PROCESSES = SpringBoard pasted Preferences
 
