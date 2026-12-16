@@ -77,8 +77,10 @@ FuckClip/
 ### 1. 安装基础依赖
 
 ```bash
-brew install ldid dpkg fakeroot xz
+brew install ldid dpkg xz
 ```
+
+> **Apple Silicon (M1/M2/M3/M4) 注意**：不要安装 Homebrew 的 `fakeroot`（否则打包时会出现 `libfakeroot.dylib` arm64/arm64e 架构冲突），Theos 直接使用 `dpkg-deb` / `dm.pl` 打包即可。
 
 确认 Xcode 命令行工具路径指向完整 Xcode（避免仅指向 CommandLineTools 导致缺少 iPhoneOS SDK）：
 

@@ -9,21 +9,19 @@ on:
 
 jobs:
   build:
-    name: Build ${{ matrix.scheme }} (.deb)
+    name: Build Rootless & RootHide (.deb)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        scheme: [rootless, roothide]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies (ldid, dpkg, fakeroot)
+      - name: Install build dependencies (ldid, dpkg)
         run: |
-          brew update
-          brew install ldid dpkg fakeroot
+          # Note: Do NOT install Homebrew fakeroot on Apple Silicon macOS because
+          # libfakeroot.dylib (arm64) fails DYLD_INSERT_LIBRARIES into arm64e /bin/sh.
+          # Theos packages cleanly via dpkg-deb / dm.pl without fakeroot.
+          brew install ldid dpkg
 
       - name: Install RootHide-compatible Theos & iOS 16.5 SDK
         env:
@@ -50,69 +48,97 @@ jobs:
             Prefs/Resources/Info.plist \
             Prefs/Resources/Root.plist
 
-      - name: Build & Package (${{ matrix.scheme }})
+      - name: Build & Package Rootless (.deb)
         run: |
-          make clean THEOS_PACKAGE_SCHEME=${{ matrix.scheme }}
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=${{ matrix.scheme }}
+          make clean THEOS_PACKAGE_SCHEME=rootless
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           ls -la packages/
 
-      - name: Verify .deb structure and Mach-O linkage
+      - name: Build & Package RootHide (.deb)
         run: |
-          DEB=$(ls -1 packages/*.deb | head -n 1)
-          echo "Inspecting package: $DEB"
-          dpkg-deb --info "$DEB"
-          echo "=== Package Contents ==="
-          dpkg-deb --contents "$DEB"
+          make clean THEOS_PACKAGE_SCHEME=roothide
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          ls -la packages/
 
-          # Verify expected Architecture
-          ARCH=$(dpkg-deb -f "$DEB" Architecture)
-          echo "Package Architecture: $ARCH"
-          if [[ "${{ matrix.scheme }}" == "rootless" ]] && [[ "$ARCH" != "iphoneos-arm64" ]]; then
-            echo "[ERROR] Expected iphoneos-arm64 for rootless, got $ARCH" >&2
-            exit 1
-          fi
-          if [[ "${{ matrix.scheme }}" == "roothide" ]] && [[ "$ARCH" != "iphoneos-arm64e" ]]; then
-            echo "[ERROR] Expected iphoneos-arm64e for roothide, got $ARCH" >&2
-            exit 1
-          fi
-
-          # Extract and inspect Mach-O binaries
-          mkdir -p /tmp/verify-deb
-          dpkg-deb -x "$DEB" /tmp/verify-deb
-
-          DAEMON_DYLIB=$(find /tmp/verify-deb -name "FuckClipDaemon.dylib" | head -n 1)
-          UI_DYLIB=$(find /tmp/verify-deb -name "FuckClipUI.dylib" | head -n 1)
-          PREFS_BIN=$(find /tmp/verify-deb -name "FuckClipPrefs" -type f | head -n 1)
-          PREFS_ENTRY=$(find /tmp/verify-deb -name "FuckClipPrefs.plist" | head -n 1)
-
-          for f in "$DAEMON_DYLIB" "$UI_DYLIB" "$PREFS_BIN" "$PREFS_ENTRY"; do
-            if [[ -z "$f" || ! -f "$f" ]]; then
-              echo "[ERROR] Missing expected packaged file in $DEB" >&2
+      - name: Verify both .deb packages and Mach-O linkage
+        run: |
+          verify_deb() {
+            local scheme="$1"
+            local expected_arch="$2"
+            local deb
+            deb=$(ls -1 packages/*_"${expected_arch}".deb | head -n 1)
+            if [[ -z "$deb" || ! -f "$deb" ]]; then
+              echo "[ERROR] Missing .deb for $scheme ($expected_arch)" >&2
               exit 1
             fi
-          done
 
-          echo "=== Mach-O architectures ==="
-          file "$DAEMON_DYLIB" "$UI_DYLIB" "$PREFS_BIN"
+            echo "=========================================="
+            echo " Inspecting ${scheme}: ${deb}"
+            echo "=========================================="
+            dpkg-deb --info "$deb"
+            echo "=== Contents ==="
+            dpkg-deb --contents "$deb"
 
-          echo "=== FuckClipDaemon.dylib linked libraries ==="
-          otool -L "$DAEMON_DYLIB"
-          if otool -L "$DAEMON_DYLIB" | grep -q "UIKit"; then
-            echo "[ERROR] FuckClipDaemon.dylib must NOT link UIKit!" >&2
-            exit 1
-          fi
+            local arch
+            arch=$(dpkg-deb -f "$deb" Architecture)
+            if [[ "$arch" != "$expected_arch" ]]; then
+              echo "[ERROR] Expected Architecture=$expected_arch, got $arch" >&2
+              exit 1
+            fi
 
-          echo "=== FuckClipUI.dylib linked libraries ==="
-          otool -L "$UI_DYLIB"
+            local workdir="/tmp/verify-${scheme}"
+            rm -rf "$workdir"
+            mkdir -p "$workdir"
+            dpkg-deb -x "$deb" "$workdir"
 
-          echo "=== FuckClipPrefs linked libraries ==="
-          otool -L "$PREFS_BIN"
+            local daemon_dylib ui_dylib prefs_bin prefs_entry
+            daemon_dylib=$(find "$workdir" -name "FuckClipDaemon.dylib" | head -n 1)
+            ui_dylib=$(find "$workdir" -name "FuckClipUI.dylib" | head -n 1)
+            prefs_bin=$(find "$workdir" -name "FuckClipPrefs" -type f | head -n 1)
+            prefs_entry=$(find "$workdir" -name "FuckClipPrefs.plist" | head -n 1)
 
-          echo "All verifications PASSED for ${{ matrix.scheme }}!"
+            for f in "$daemon_dylib" "$ui_dylib" "$prefs_bin" "$prefs_entry"; do
+              if [[ -z "$f" || ! -f "$f" ]]; then
+                echo "[ERROR] Missing expected packaged file in $deb" >&2
+                exit 1
+              fi
+            done
 
-      - name: Upload .deb artifact (${{ matrix.scheme }})
+            # Verify rootless prefix vs roothide root layout
+            if [[ "$scheme" == "rootless" ]] && [[ "$daemon_dylib" != *"/var/jb/"* ]]; then
+              echo "[ERROR] Rootless dylib not under /var/jb: $daemon_dylib" >&2
+              exit 1
+            fi
+            if [[ "$scheme" == "roothide" ]] && [[ "$daemon_dylib" == *"/var/jb/"* ]]; then
+              echo "[ERROR] RootHide dylib must not be under /var/jb: $daemon_dylib" >&2
+              exit 1
+            fi
+
+            echo "=== Mach-O architectures ==="
+            file "$daemon_dylib" "$ui_dylib" "$prefs_bin"
+
+            echo "=== FuckClipDaemon.dylib linked libraries ==="
+            otool -L "$daemon_dylib"
+            if otool -L "$daemon_dylib" | grep -q "UIKit"; then
+              echo "[ERROR] FuckClipDaemon.dylib must NOT link UIKit!" >&2
+              exit 1
+            fi
+
+            echo "=== FuckClipUI.dylib linked libraries ==="
+            otool -L "$ui_dylib"
+
+            echo "=== FuckClipPrefs linked libraries ==="
+            otool -L "$prefs_bin"
+
+            echo "[PASS] ${scheme} verification succeeded!"
+          }
+
+          verify_deb "rootless" "iphoneos-arm64"
+          verify_deb "roothide" "iphoneos-arm64e"
+
+      - name: Upload Rootless & RootHide .deb artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FuckClip-${{ matrix.scheme }}-deb
+          name: FuckClip-debs-rootless-roothide
           path: packages/*.deb
           if-no-files-found: error
