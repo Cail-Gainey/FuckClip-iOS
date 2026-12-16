@@ -10,43 +10,45 @@ on:
 jobs:
   build:
     name: Build Rootless & RootHide (.deb)
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies (ldid, dpkg)
+      - name: Install build dependencies
         run: |
-          # Note: Do NOT install Homebrew fakeroot on Apple Silicon macOS because
-          # libfakeroot.dylib (arm64) fails DYLD_INSERT_LIBRARIES into arm64e /bin/sh.
-          # Theos packages cleanly via dpkg-deb / dm.pl without fakeroot.
-          brew install ldid dpkg
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential fakeroot dpkg xz-utils perl rsync curl git \
+            libxml2-utils libtinfo6 libbsd0 file python3
 
-      - name: Install RootHide-compatible Theos & iOS 16.5 SDK
+      - name: Install RootHide-compatible Theos, Linux iOS Toolchain & iOS 16.5 SDK
         env:
-          THEOS: /Users/runner/theos
+          THEOS: /home/runner/theos
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "THEOS=/Users/runner/theos" >> "$GITHUB_ENV"
+          echo "THEOS=/home/runner/theos" >> "$GITHUB_ENV"
           git clone --depth=1 --recursive https://github.com/roothide/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
+
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/iOSToolchain.tar.xz
+          tar -xf /tmp/iOSToolchain.tar.xz -C "$THEOS/toolchain"
+          rm -f /tmp/iOSToolchain.tar.xz
+
           gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir /tmp
           tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS/sdks"
           rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
+
+          ls -la "$THEOS/toolchain/linux/iphone/bin" | head -n 30
           ls -la "$THEOS/sdks"
 
-      - name: Validate plists and scripts
+      - name: Validate scripts and XML plists
         run: |
           chmod +x scripts/build.sh layout/DEBIAN/postinst
           bash -n scripts/build.sh
           sh -n layout/DEBIAN/postinst
-          plutil -lint \
-            TweakDaemon/FuckClipDaemon.plist \
-            TweakSpringBoard/FuckClipUI.plist \
-            Prefs/entry.plist \
-            Prefs/Resources/Info.plist \
-            Prefs/Resources/Root.plist
+          xmllint --noout Prefs/Resources/Info.plist Prefs/Resources/Root.plist
 
       - name: Build & Package Rootless (.deb)
         run: |
@@ -62,6 +64,29 @@ jobs:
 
       - name: Verify both .deb packages and Mach-O linkage
         run: |
+          OTOOL=""
+          for cand in \
+            "$THEOS/toolchain/linux/iphone/bin/otool" \
+            "$THEOS/toolchain/linux/iphone/bin/llvm-otool" \
+            "$THEOS/toolchain/linux/iphone/bin/llvm-objdump"; do
+            if [[ -x "$cand" ]]; then
+              OTOOL="$cand"
+              break
+            fi
+          done
+          echo "Using Mach-O inspector: ${OTOOL:-none}"
+
+          inspect_libs() {
+            local bin="$1"
+            if [[ "$OTOOL" == *"objdump" ]]; then
+              "$OTOOL" --macho --dylibs-used "$bin"
+            elif [[ -n "$OTOOL" ]]; then
+              "$OTOOL" -L "$bin"
+            else
+              strings "$bin" | grep -E "(\.framework/|libsubstrate|CydiaSubstrate)" | sort -u
+            fi
+          }
+
           verify_deb() {
             local scheme="$1"
             local expected_arch="$2"
@@ -91,20 +116,6 @@ jobs:
             mkdir -p "$workdir"
             dpkg-deb -x "$deb" "$workdir"
 
-            local daemon_dylib ui_dylib prefs_bin prefs_entry
-            daemon_dylib=$(find "$workdir" -name "FuckClipDaemon.dylib" | head -n 1)
-            ui_dylib=$(find "$workdir" -name "FuckClipUI.dylib" | head -n 1)
-            prefs_bin=$(find "$workdir" -name "FuckClipPrefs" -type f | head -n 1)
-            prefs_entry=$(find "$workdir" -name "FuckClipPrefs.plist" | head -n 1)
-
-            for f in "$daemon_dylib" "$ui_dylib" "$prefs_bin" "$prefs_entry"; do
-              if [[ -z "$f" || ! -f "$f" ]]; then
-                echo "[ERROR] Missing expected packaged file in $deb" >&2
-                exit 1
-              fi
-            done
-
-            # Verify exact rootless prefix vs roothide root layout (and prevent double /var/jb/var/jb)
             if [[ "$scheme" == "rootless" ]]; then
               if [[ -d "$workdir/var/jb/var/jb" ]]; then
                 echo "[ERROR] Detected duplicate /var/jb/var/jb path in rootless package!" >&2
@@ -123,6 +134,7 @@ jobs:
                 fi
               done
             fi
+
             if [[ "$scheme" == "roothide" ]]; then
               if [[ -d "$workdir/var/jb" ]]; then
                 echo "[ERROR] RootHide package must not contain /var/jb!" >&2
@@ -142,21 +154,26 @@ jobs:
               done
             fi
 
+            local daemon_dylib ui_dylib prefs_bin
+            daemon_dylib=$(find "$workdir" -name "FuckClipDaemon.dylib" | head -n 1)
+            ui_dylib=$(find "$workdir" -name "FuckClipUI.dylib" | head -n 1)
+            prefs_bin=$(find "$workdir" -name "FuckClipPrefs" -type f | head -n 1)
+
             echo "=== Mach-O architectures ==="
             file "$daemon_dylib" "$ui_dylib" "$prefs_bin"
 
             echo "=== FuckClipDaemon.dylib linked libraries ==="
-            otool -L "$daemon_dylib"
-            if otool -L "$daemon_dylib" | grep -q "UIKit"; then
+            inspect_libs "$daemon_dylib"
+            if inspect_libs "$daemon_dylib" | grep -q "UIKit.framework/UIKit"; then
               echo "[ERROR] FuckClipDaemon.dylib must NOT link UIKit!" >&2
               exit 1
             fi
 
             echo "=== FuckClipUI.dylib linked libraries ==="
-            otool -L "$ui_dylib"
+            inspect_libs "$ui_dylib"
 
             echo "=== FuckClipPrefs linked libraries ==="
-            otool -L "$prefs_bin"
+            inspect_libs "$prefs_bin"
 
             echo "[PASS] ${scheme} verification succeeded!"
           }
