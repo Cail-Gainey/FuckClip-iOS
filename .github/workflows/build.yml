@@ -104,14 +104,42 @@ jobs:
               fi
             done
 
-            # Verify rootless prefix vs roothide root layout
-            if [[ "$scheme" == "rootless" ]] && [[ "$daemon_dylib" != *"/var/jb/"* ]]; then
-              echo "[ERROR] Rootless dylib not under /var/jb: $daemon_dylib" >&2
-              exit 1
+            # Verify exact rootless prefix vs roothide root layout (and prevent double /var/jb/var/jb)
+            if [[ "$scheme" == "rootless" ]]; then
+              if [[ -d "$workdir/var/jb/var/jb" ]]; then
+                echo "[ERROR] Detected duplicate /var/jb/var/jb path in rootless package!" >&2
+                exit 1
+              fi
+              for rel in \
+                "var/jb/Library/MobileSubstrate/DynamicLibraries/FuckClipDaemon.dylib" \
+                "var/jb/Library/MobileSubstrate/DynamicLibraries/FuckClipDaemon.plist" \
+                "var/jb/Library/MobileSubstrate/DynamicLibraries/FuckClipUI.dylib" \
+                "var/jb/Library/MobileSubstrate/DynamicLibraries/FuckClipUI.plist" \
+                "var/jb/Library/PreferenceBundles/FuckClipPrefs.bundle/FuckClipPrefs" \
+                "var/jb/Library/PreferenceLoader/Preferences/FuckClipPrefs.plist"; do
+                if [[ ! -f "$workdir/$rel" ]]; then
+                  echo "[ERROR] Missing expected rootless file: $rel" >&2
+                  exit 1
+                fi
+              done
             fi
-            if [[ "$scheme" == "roothide" ]] && [[ "$daemon_dylib" == *"/var/jb/"* ]]; then
-              echo "[ERROR] RootHide dylib must not be under /var/jb: $daemon_dylib" >&2
-              exit 1
+            if [[ "$scheme" == "roothide" ]]; then
+              if [[ -d "$workdir/var/jb" ]]; then
+                echo "[ERROR] RootHide package must not contain /var/jb!" >&2
+                exit 1
+              fi
+              for rel in \
+                "Library/MobileSubstrate/DynamicLibraries/FuckClipDaemon.dylib" \
+                "Library/MobileSubstrate/DynamicLibraries/FuckClipDaemon.plist" \
+                "Library/MobileSubstrate/DynamicLibraries/FuckClipUI.dylib" \
+                "Library/MobileSubstrate/DynamicLibraries/FuckClipUI.plist" \
+                "Library/PreferenceBundles/FuckClipPrefs.bundle/FuckClipPrefs" \
+                "Library/PreferenceLoader/Preferences/FuckClipPrefs.plist"; do
+                if [[ ! -f "$workdir/$rel" ]]; then
+                  echo "[ERROR] Missing expected roothide file: $rel" >&2
+                  exit 1
+                fi
+              done
             fi
 
             echo "=== Mach-O architectures ==="
