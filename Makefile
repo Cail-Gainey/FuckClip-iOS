@@ -27,10 +27,12 @@ after-stage::
 		"FuckClipPrefs:com.gainey.fuckclip.prefs"; do \
 		name="$${pair%%:*}"; ident="$${pair#*:}"; \
 		for bin in $$(find "$(THEOS_STAGING_DIR)" -type f -name "$$name"); do \
+			echo "==> Ad-hoc signing $$bin ($$ident)..."; \
 			if [ "$$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then \
 				codesign -f -s - -i "$$ident" "$$bin"; \
 			else \
 				ldid -Cadhoc -S "-I$$ident" "$$bin"; \
+				python3 "$(CURDIR)/scripts/sign_adhoc.py" "$$bin" "$$ident"; \
 			fi; \
 		done; \
 	done$(ECHO_END)
