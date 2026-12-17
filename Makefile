@@ -16,3 +16,21 @@ include $(THEOS)/makefiles/common.mk
 SUBPROJECTS += TweakDaemon TweakSpringBoard Prefs
 
 include $(THEOS_MAKE_PATH)/aggregate.mk
+
+# Re-sign staged binaries with clean bundle identifiers and mandatory CS_ADHOC (0x2)
+# so iOS 15/16/17+ AMFI / Rootless / RootHide never reject them with code signature invalid.
+after-stage::
+	$(ECHO_NOTHING)set -e; \
+	for pair in \
+		"FuckClipDaemon.dylib:com.gainey.fuckclip.daemon" \
+		"FuckClipUI.dylib:com.gainey.fuckclip.ui" \
+		"FuckClipPrefs:com.gainey.fuckclip.prefs"; do \
+		name="$${pair%%:*}"; ident="$${pair#*:}"; \
+		for bin in $$(find "$(THEOS_STAGING_DIR)" -type f -name "$$name"); do \
+			if [ "$$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then \
+				codesign -f -s - -i "$$ident" "$$bin"; \
+			else \
+				ldid -Cadhoc -S "-I$$ident" "$$bin"; \
+			fi; \
+		done; \
+	done$(ECHO_END)

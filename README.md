@@ -77,8 +77,10 @@ FuckClip/
 ### 1. 安装基础依赖
 
 ```bash
-brew install ldid dpkg xz
+brew install ldid-procursus dpkg xz
 ```
+
+> **代码签名说明**：macOS 本机打包时 `Makefile` 会在 `after-stage` 阶段自动使用系统原生 `codesign` 对产物进行标准 Ad-Hoc 签名（带 `CS_ADHOC` 标记与完整 Bundle ID）；在 Linux 构建环境中请使用 `ProcursusTeam/ldid`（避免旧版 Saurik `ldid` 缺失 `CS_ADHOC` 标记导致 iOS 15/16/17+ 报 `code signature invalid`）。
 
 > **Apple Silicon (M1/M2/M3/M4) 注意**：不要安装 Homebrew 的 `fakeroot`（否则打包时会出现 `libfakeroot.dylib` arm64/arm64e 架构冲突），Theos 直接使用 `dpkg-deb` / `dm.pl` 打包即可。
 
@@ -131,7 +133,9 @@ chmod +x scripts/build.sh layout/DEBIAN/postinst
 
 ### 4. 安装与验证
 
-1. 通过 Sileo / Zebra（或 `dpkg -i`）安装对应架构的 `.deb`，安装后点击 **重启 SpringBoard（注销）**。
+1. 通过 Sileo / Zebra（或 `dpkg -i`）安装对应越狱环境的 `.deb`，安装后点击 **重启 SpringBoard（注销）**：
+   - **Rootless 越狱**（Dopamine / palera1n 等）：安装 `com.gainey.fuckclip_*_iphoneos-arm64.deb`
+   - **RootHide 越狱**（Dopamine-RootHide / RootHide Bootstrap 等）：直接安装原生 RootHide 包 `com.gainey.fuckclip_*_iphoneos-arm64e.deb`（**请勿**将 Rootless 的 `arm64.deb` 交给 RootHide Patcher 转换安装；RootHide Bootstrap 用户请通过 Sileo 安装以触发签名信任）。
 2. 打开系统 **设置 -> FuckClip**，点击 **「测试 SpringBoard 拦截弹窗」** 验证 4 按钮弹窗。
 3. 在 **「应用单独配置」** 中搜索并自定义任意 App 的读写规则，或直接使用全局默认策略。
 

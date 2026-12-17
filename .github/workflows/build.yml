@@ -36,6 +36,18 @@ jobs:
           tar -xf /tmp/iOSToolchain.tar.xz -C "$THEOS/toolchain"
           rm -f /tmp/iOSToolchain.tar.xz
 
+          # Replace legacy ldid (which omits CS_ADHOC 0x2 and embeds invalid Apple cert requirements)
+          # with ProcursusTeam/ldid for valid iOS 15/16/17+ Rootless & RootHide ad-hoc signatures
+          gh release download --repo ProcursusTeam/ldid --pattern "ldid_linux_x86_64" --dir /tmp
+          chmod +x /tmp/ldid_linux_x86_64
+          sudo install -m 0755 /tmp/ldid_linux_x86_64 /usr/local/bin/ldid
+          install -m 0755 /tmp/ldid_linux_x86_64 "$THEOS/toolchain/linux/iphone/bin/ldid"
+          if [[ -d "$THEOS/bin" ]]; then
+            install -m 0755 /tmp/ldid_linux_x86_64 "$THEOS/bin/ldid"
+          fi
+          rm -f /tmp/ldid_linux_x86_64
+          which ldid
+
           gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir /tmp
           tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS/sdks"
           rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
@@ -174,6 +186,111 @@ jobs:
 
             echo "=== FuckClipPrefs linked libraries ==="
             inspect_libs "$prefs_bin"
+
+            echo "=== Verifying Mach-O LC_CODE_SIGNATURE (CS_ADHOC + SHA-256 page hashes) ==="
+            python3 - "$daemon_dylib" "$ui_dylib" "$prefs_bin" <<'PYEOF'
+          import hashlib, struct, sys
+
+          CS_ADHOC = 0x2
+
+          def verify_macho_cs(path):
+              with open(path, "rb") as f:
+                  raw = f.read()
+              magic = struct.unpack(">I", raw[:4])[0]
+              slices = []
+              if magic == 0xcafebabe:
+                  nfat = struct.unpack(">I", raw[4:8])[0]
+                  for i in range(nfat):
+                      ct, cs, off, sz, _ = struct.unpack(">IIIII", raw[8 + i * 20 : 28 + i * 20])
+                      arch = "arm64e" if (cs & 0xff) == 2 else "arm64"
+                      slices.append((arch, off, sz))
+              else:
+                  slices.append(("thin", 0, len(raw)))
+
+              for arch, off, sz in slices:
+                  data = raw[off : off + sz]
+                  m, _, _, _, ncmds = struct.unpack("<IIIII", data[:20])
+                  if m != 0xfeedfacf:
+                      raise SystemExit(f"[ERROR] {path} [{arch}]: unexpected Mach-O magic 0x{m:x}")
+                  p = 32
+                  csoff = cssz = 0
+                  for _ in range(ncmds):
+                      cmd, cmdsize = struct.unpack("<II", data[p : p + 8])
+                      if cmd == 0x1d:  # LC_CODE_SIGNATURE
+                          csoff, cssz = struct.unpack("<II", data[p + 8 : p + 16])
+                          break
+                      p += cmdsize
+                  if not csoff or not cssz or csoff + cssz > len(data):
+                      raise SystemExit(f"[ERROR] {path} [{arch}]: missing or out-of-bounds LC_CODE_SIGNATURE")
+
+                  blob = data[csoff : csoff + cssz]
+                  sb_magic, sb_len, sb_count = struct.unpack(">III", blob[:12])
+                  if sb_magic != 0xfade0cc0 or sb_len > cssz:
+                      raise SystemExit(f"[ERROR] {path} [{arch}]: invalid SuperBlob magic=0x{sb_magic:x} len={sb_len}")
+
+                  has_sha256_cd = False
+                  req_blob = None
+                  cds = []
+                  for i in range(sb_count):
+                      btype, boff = struct.unpack(">II", blob[12 + i * 8 : 20 + i * 8])
+                      bmagic, blen = struct.unpack(">II", blob[boff : boff + 8])
+                      if bmagic == 0xfade0c02:
+                          cds.append((btype, boff, blen))
+                      elif bmagic == 0xfade0c01:
+                          req_blob = blob[boff : boff + blen]
+                          req_count = struct.unpack(">I", req_blob[8:12])[0]
+                          if req_count != 0:
+                              raise SystemExit(
+                                  f"[ERROR] {path} [{arch}]: ad-hoc binary has non-empty Requirements blob (count={req_count})"
+                              )
+
+                  if not cds:
+                      raise SystemExit(f"[ERROR] {path} [{arch}]: no CodeDirectory found")
+
+                  for btype, boff, blen in cds:
+                      ver, flags, hash_off, ident_off, n_spec, n_code, code_limit = struct.unpack(
+                          ">IIIIIII", blob[boff + 8 : boff + 36]
+                      )
+                      hash_sz, hash_type, _, pg_log2 = struct.unpack(">BBBB", blob[boff + 36 : boff + 40])
+                      ident = blob[boff + ident_off :].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                      if not (flags & CS_ADHOC):
+                          raise SystemExit(
+                              f"[ERROR] {path} [{arch}]: CodeDirectory missing CS_ADHOC (flags=0x{flags:x}, ident={ident!r})"
+                          )
+                      if ident.endswith(".unsigned"):
+                          raise SystemExit(
+                              f"[ERROR] {path} [{arch}]: dirty intermediate identifier {ident!r}"
+                          )
+                      if hash_type == 2 and hash_sz == 32:
+                          hasher = hashlib.sha256
+                          has_sha256_cd = True
+                      elif hash_type == 1 and hash_sz == 20:
+                          hasher = hashlib.sha1
+                      else:
+                          raise SystemExit(f"[ERROR] {path} [{arch}]: unsupported hashType={hash_type} hashSize={hash_sz}")
+
+                      pg_sz = 1 << pg_log2
+                      for pg in range(n_code):
+                          s = pg * pg_sz
+                          e = min(s + pg_sz, code_limit)
+                          actual = hasher(data[s:e]).digest()
+                          expected = blob[boff + hash_off + pg * hash_sz : boff + hash_off + (pg + 1) * hash_sz]
+                          if actual != expected:
+                              raise SystemExit(f"[ERROR] {path} [{arch}]: page {pg} hash mismatch")
+
+                      if req_blob is not None and n_spec >= 2:
+                          expected_req = blob[boff + hash_off - 2 * hash_sz : boff + hash_off - hash_sz]
+                          if expected_req != b"\x00" * hash_sz and hasher(req_blob).digest() != expected_req:
+                              raise SystemExit(f"[ERROR] {path} [{arch}]: Requirements special slot -2 hash mismatch")
+
+                      print(f"[CS OK] {path} [{arch}] ident={ident} flags=0x{flags:x} hashType={hash_type} pages={n_code}")
+
+                  if not has_sha256_cd:
+                      raise SystemExit(f"[ERROR] {path} [{arch}]: missing SHA-256 CodeDirectory")
+
+          for bin_path in sys.argv[1:]:
+              verify_macho_cs(bin_path)
+          PYEOF
 
             echo "[PASS] ${scheme} verification succeeded!"
           }
