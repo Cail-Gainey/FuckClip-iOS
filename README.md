@@ -80,7 +80,7 @@ FuckClip/
 brew install ldid-procursus dpkg xz
 ```
 
-> **代码签名说明**：macOS 本机打包时 `Makefile` 会在 `after-stage` 阶段自动使用系统原生 `codesign` 对产物进行标准 Ad-Hoc 签名（带 `CS_ADHOC` 标记与完整 Bundle ID）；在 Linux 构建环境中请使用 `ProcursusTeam/ldid`（避免旧版 Saurik `ldid` 缺失 `CS_ADHOC` 标记导致 iOS 15/16/17+ 报 `code signature invalid`）。
+> **代码签名与 arm64e ABI 说明**：请使用 **macOS + Xcode 12+**（Apple Clang）编译与打包，以确保生成新版 **arm64e ABI v2 (`0x80000002`, `caps=0x80`)** 与原生 `codesign` Ad-Hoc 签名（`CS_ADHOC`）。Linux 旧版 `clang-11` 工具链仅能生成旧版 arm64e ABI (`0x00000002`)，会被 Dopamine-RootHide 的 trustcache 收集逻辑跳过，导致 `dlopen` 报 `code signature invalid (errno=1)`。
 
 > **Apple Silicon (M1/M2/M3/M4) 注意**：不要安装 Homebrew 的 `fakeroot`（否则打包时会出现 `libfakeroot.dylib` arm64/arm64e 架构冲突），Theos 直接使用 `dpkg-deb` / `dm.pl` 打包即可。
 

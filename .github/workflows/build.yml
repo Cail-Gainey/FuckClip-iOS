@@ -10,57 +10,61 @@ on:
 jobs:
   build:
     name: Build Rootless & RootHide (.deb)
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential fakeroot dpkg xz-utils perl rsync curl git \
-            libxml2-utils libtinfo6 libbsd0 file python3
-
-      - name: Install RootHide-compatible Theos, Linux iOS Toolchain & iOS 16.5 SDK
+      - name: Install build dependencies (dpkg & ProcursusTeam ldid)
         env:
-          THEOS: /home/runner/theos
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          # Do NOT install Homebrew fakeroot on Apple Silicon macOS (arm64/arm64e DYLD conflict).
+          brew install dpkg
+
+          ARCH_SUFFIX="arm64"
+          if [[ "$(uname -m)" == "x86_64" ]]; then
+            ARCH_SUFFIX="x86_64"
+          fi
+          gh release download --repo ProcursusTeam/ldid --pattern "ldid_macosx_${ARCH_SUFFIX}" --dir /tmp
+          chmod +x "/tmp/ldid_macosx_${ARCH_SUFFIX}"
+          sudo mkdir -p /usr/local/bin
+          sudo install -m 0755 "/tmp/ldid_macosx_${ARCH_SUFFIX}" /usr/local/bin/ldid
+          rm -f "/tmp/ldid_macosx_${ARCH_SUFFIX}"
+
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          which ldid dpkg-deb codesign
+          xcrun -sdk iphoneos clang --version
+
+      - name: Install RootHide-compatible Theos & iOS 16.5 SDK
+        env:
+          THEOS: /Users/runner/theos
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "THEOS=/home/runner/theos" >> "$GITHUB_ENV"
+          echo "THEOS=/Users/runner/theos" >> "$GITHUB_ENV"
           git clone --depth=1 --recursive https://github.com/roothide/theos.git "$THEOS"
 
-          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
-          curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/iOSToolchain.tar.xz
-          tar -xf /tmp/iOSToolchain.tar.xz -C "$THEOS/toolchain"
-          rm -f /tmp/iOSToolchain.tar.xz
-
-          # Replace legacy ldid (which omits CS_ADHOC 0x2 and embeds invalid Apple cert requirements)
-          # with ProcursusTeam/ldid for valid iOS 15/16/17+ Rootless & RootHide ad-hoc signatures
-          gh release download --repo ProcursusTeam/ldid --pattern "ldid_linux_x86_64" --dir /tmp
-          chmod +x /tmp/ldid_linux_x86_64
-          sudo install -m 0755 /tmp/ldid_linux_x86_64 /usr/local/bin/ldid
-          install -m 0755 /tmp/ldid_linux_x86_64 "$THEOS/toolchain/linux/iphone/bin/ldid"
-          if [[ -d "$THEOS/bin" ]]; then
-            install -m 0755 /tmp/ldid_linux_x86_64 "$THEOS/bin/ldid"
-          fi
-          rm -f /tmp/ldid_linux_x86_64
-          which ldid
-
+          mkdir -p "$THEOS/sdks"
           gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir /tmp
           tar -xf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS/sdks"
           rm -f /tmp/iPhoneOS16.5.sdk.tar.xz
 
-          ls -la "$THEOS/toolchain/linux/iphone/bin" | head -n 30
           ls -la "$THEOS/sdks"
 
-      - name: Validate scripts and XML plists
+      - name: Validate scripts and plists
         run: |
           chmod +x scripts/build.sh layout/DEBIAN/postinst
           bash -n scripts/build.sh
           sh -n layout/DEBIAN/postinst
-          xmllint --noout Prefs/Resources/Info.plist Prefs/Resources/Root.plist
+          plutil -lint \
+            TweakDaemon/FuckClipDaemon.plist \
+            TweakSpringBoard/FuckClipUI.plist \
+            Prefs/entry.plist \
+            Prefs/Resources/Info.plist \
+            Prefs/Resources/Root.plist
 
       - name: Build & Package Rootless (.deb)
         run: |
@@ -76,27 +80,8 @@ jobs:
 
       - name: Verify both .deb packages and Mach-O linkage
         run: |
-          OTOOL=""
-          for cand in \
-            "$THEOS/toolchain/linux/iphone/bin/otool" \
-            "$THEOS/toolchain/linux/iphone/bin/llvm-otool" \
-            "$THEOS/toolchain/linux/iphone/bin/llvm-objdump"; do
-            if [[ -x "$cand" ]]; then
-              OTOOL="$cand"
-              break
-            fi
-          done
-          echo "Using Mach-O inspector: ${OTOOL:-none}"
-
           inspect_libs() {
-            local bin="$1"
-            if [[ "$OTOOL" == *"objdump" ]]; then
-              "$OTOOL" --macho --dylibs-used "$bin"
-            elif [[ -n "$OTOOL" ]]; then
-              "$OTOOL" -L "$bin"
-            else
-              strings "$bin" | grep -E "(\.framework/|libsubstrate|CydiaSubstrate)" | sort -u
-            fi
+            otool -L "$1"
           }
 
           verify_deb() {
@@ -187,11 +172,13 @@ jobs:
             echo "=== FuckClipPrefs linked libraries ==="
             inspect_libs "$prefs_bin"
 
-            echo "=== Verifying Mach-O LC_CODE_SIGNATURE (CS_ADHOC + SHA-256 page hashes) ==="
+            echo "=== Verifying arm64e ABI v2 (0x80000002) & LC_CODE_SIGNATURE (CS_ADHOC + SHA-256) ==="
             python3 - "$daemon_dylib" "$ui_dylib" "$prefs_bin" <<'PYEOF'
           import hashlib, struct, sys
 
           CS_ADHOC = 0x2
+          CPU_SUBTYPE_ARM64E = 0x2
+          CPU_SUBTYPE_ARM64E_ABI_V2 = 0x80000000
 
           def verify_macho_cs(path):
               with open(path, "rb") as f:
@@ -202,16 +189,29 @@ jobs:
                   nfat = struct.unpack(">I", raw[4:8])[0]
                   for i in range(nfat):
                       ct, cs, off, sz, _ = struct.unpack(">IIIII", raw[8 + i * 20 : 28 + i * 20])
-                      arch = "arm64e" if (cs & 0xff) == 2 else "arm64"
+                      arch = "arm64e" if (cs & 0xff) == CPU_SUBTYPE_ARM64E else "arm64"
+                      if arch == "arm64e" and cs != (CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2):
+                          raise SystemExit(
+                              f"[ERROR] {path} [fat arm64e]: expected ABI v2 cpusubtype 0x80000002, got 0x{cs:08x} "
+                              f"(old arm64e ABI is skipped by Dopamine-RootHide trustcache!)"
+                          )
                       slices.append((arch, off, sz))
               else:
-                  slices.append(("thin", 0, len(raw)))
+                  raise SystemExit(f"[ERROR] {path}: expected universal fat Mach-O (arm64 + arm64e)")
+
+              archs = {a for a, _, _ in slices}
+              if archs != {"arm64", "arm64e"}:
+                  raise SystemExit(f"[ERROR] {path}: expected slices arm64+arm64e, got {sorted(archs)}")
 
               for arch, off, sz in slices:
                   data = raw[off : off + sz]
-                  m, _, _, _, ncmds = struct.unpack("<IIIII", data[:20])
+                  m, _, mach_cs, _, ncmds = struct.unpack("<IIIII", data[:20])
                   if m != 0xfeedfacf:
                       raise SystemExit(f"[ERROR] {path} [{arch}]: unexpected Mach-O magic 0x{m:x}")
+                  if arch == "arm64e" and mach_cs != (CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2):
+                      raise SystemExit(
+                          f"[ERROR] {path} [macho arm64e]: expected ABI v2 cpusubtype 0x80000002, got 0x{mach_cs:08x}"
+                      )
                   p = 32
                   csoff = cssz = 0
                   for _ in range(ncmds):
@@ -283,7 +283,7 @@ jobs:
                           if expected_req != b"\x00" * hash_sz and hasher(req_blob).digest() != expected_req:
                               raise SystemExit(f"[ERROR] {path} [{arch}]: Requirements special slot -2 hash mismatch")
 
-                      print(f"[CS OK] {path} [{arch}] ident={ident} flags=0x{flags:x} hashType={hash_type} pages={n_code}")
+                      print(f"[CS OK] {path} [{arch} 0x{mach_cs:08x}] ident={ident} flags=0x{flags:x} hashType={hash_type} pages={n_code}")
 
                   if not has_sha256_cd:
                       raise SystemExit(f"[ERROR] {path} [{arch}]: missing SHA-256 CodeDirectory")
@@ -291,6 +291,9 @@ jobs:
           for bin_path in sys.argv[1:]:
               verify_macho_cs(bin_path)
           PYEOF
+
+            echo "=== Apple codesign --verify ==="
+            codesign --verify --verbose=4 "$daemon_dylib" "$ui_dylib" "$prefs_bin"
 
             echo "[PASS] ${scheme} verification succeeded!"
           }
