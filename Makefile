@@ -17,9 +17,13 @@ SUBPROJECTS += TweakDaemon TweakSpringBoard Prefs
 
 include $(THEOS_MAKE_PATH)/aggregate.mk
 
-# Re-sign staged binaries with clean bundle identifiers and mandatory CS_ADHOC (0x2)
-# so iOS 15/16/17+ AMFI / Rootless / RootHide never reject them with code signature invalid.
+# Convert staged XML plists to binary1 BEFORE ad-hoc signing when FINALPACKAGE=1,
+# so Theos's later convert_xml_plist.sh pass is a no-op and does not invalidate
+# codesign's Info.plist / CodeResources hashes inside FuckClipPrefs.bundle.
 after-stage::
+ifeq ($(_THEOS_FINAL_PACKAGE),$(_THEOS_TRUE))
+	$(ECHO_NOTHING)$(THEOS_BIN_PATH)/convert_xml_plist.sh -D "$(THEOS_STAGING_DIR)"$(ECHO_END)
+endif
 	$(ECHO_NOTHING)set -e; \
 	for pair in \
 		"FuckClipDaemon.dylib:com.gainey.fuckclip.daemon" \
